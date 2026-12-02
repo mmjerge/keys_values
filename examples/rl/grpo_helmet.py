@@ -69,6 +69,12 @@ from keys_values.rl.grpo.loop import grpo_step
 from keys_values.rl.grpo.rollout import generate_completions
 from keys_values.utils import VerbosityLevels
 
+# Qwen3 non-thinking mode: what Qwen3's chat template appends to the assistant
+# turn with enable_thinking=False. litgpt's Qwen3 prompt style ends at
+# "<|im_start|>assistant\n", so without this the model opens a <think> block
+# and a short answer budget never reaches the answer.
+NO_THINK_SUFFIX = "<think>\n\n</think>\n\n"
+
 
 def targets_of(record) -> list[str]:
     out = record["output"]
@@ -113,12 +119,15 @@ def evaluate(
     chunk_size,
     fast_generate_chunk_size,
     fabric,
+    prompt_suffix: str = "",
 ) -> float:
     """Greedy generation + sub_exact_match over held-out records."""
     gpt_model.eval()
     correct = 0
     for rec in records:
-        ids = tokenizer.encode(prompt_style.apply(rec["input"]), device=fabric.device)
+        ids = tokenizer.encode(
+            prompt_style.apply(rec["input"]) + prompt_suffix, device=fabric.device
+        )
         prompt = ids.unsqueeze(0)
         gpt_model.max_seq_length = int(prompt.shape[1]) + max_new
         caps = [
@@ -240,7 +249,24 @@ def main() -> None:
         default=0,
         help="Use fast single token inference with this chunk size",
     )
+    p.add_argument(
+        "--no-think",
+        action="store_true",
+        help="Qwen3 non-thinking mode: append an empty <think></think> block "
+        "to the assistant turn (Qwen3's enable_thinking=False), in training "
+        "and eval. Without it Qwen3 opens <think> and the short answer budget "
+        "never reaches an answer (Qwen3-1.7B nq/32k: eval_acc 0.000).",
+    )
+    p.add_argument(
+        "--grad-micro-batch",
+        type=int,
+        default=None,
+        help="Sequences per chunked backward pass (default: whole group in "
+        "one pass). Exact; divides the gradient-phase peak by about "
+        "G / M. See grpo_rlvr.py --grad-micro-batch.",
+    )
     args = p.parse_args()
+    prompt_suffix = NO_THINK_SUFFIX if args.no_think else ""
 
     if args.disable_flashinfer:
         # Example-script escape hatch: FlashInfer's decode kernel rejects some
@@ -284,7 +310,10 @@ def main() -> None:
     )
 
     # Tokenized prompt lengths (needed for cache sizing).
-    enc = [tokenizer.encode(prompt_style.apply(r["input"])) for r in train_records]
+    enc = [
+        tokenizer.encode(prompt_style.apply(r["input"]) + prompt_suffix)
+        for r in train_records
+    ]
     lens = [int(e.size(0)) for e in enc]
     max_len = max(lens)
     cache_length = args.cache_length or (max_len + args.max_new_tokens + 8)
@@ -372,10 +401,16 @@ def main() -> None:
         args.chunk_size,
         args.fast_generate_chunk_size,
         fabric,
+        prompt_suffix,
     )
     print(f"step 0 | eval_acc {acc0:.3f}")
     with metrics_path.open("a") as f:
         f.write(json.dumps({"step": 0, "eval_acc": acc0}) + "\n")
+    # Same records as metrics.jsonl, rewritten after every step so a killed
+    # run keeps its history (as grpo_rlvr.py's history.json).
+    history = [{"step": 0, "eval_acc": acc0}]
+    with open(out_dir / "history.json", "w") as f:
+        json.dump(history, f, indent=2)
 
     # Training loop: each update accumulates K prompts x group_size rollouts.
     torch.manual_seed(args.seed)
@@ -405,6 +440,7 @@ def main() -> None:
                     optimizer_step=(k == K - 1),
                     grad_scale=1.0 / K,
                     advantage_mode=args.adv_mode,
+                    grad_micro_batch=args.grad_micro_batch,
                     train_cache_kwargs=train_cache_kwargs,
                 )
             )
@@ -419,6 +455,9 @@ def main() -> None:
         if "grad_sdpa_mode" in micro[0]:
             # SDPA mode of the gradient cells (flexattention / qpadded-pytorch)
             m["grad_sdpa_mode"] = micro[0]["grad_sdpa_mode"]
+        if "grad_peak_device_mib" in micro[0]:
+            # Peak device memory of the gradient phase, max over prompts.
+            m["grad_peak_device_mib"] = max(x["grad_peak_device_mib"] for x in micro)
         m["step_time_s"] = round(time.perf_counter() - t0, 2)
         # An update where every group has zero reward variance produces zero
         # advantage -> no gradient. Track how often updates carry signal.
@@ -437,14 +476,20 @@ def main() -> None:
                 args.chunk_size,
                 args.fast_generate_chunk_size,
                 fabric,
+                prompt_suffix,
             )
         with metrics_path.open("a") as f:
             f.write(json.dumps(m) + "\n")
+        history.append(m)
+        with open(out_dir / "history.json", "w") as f:
+            json.dump(history, f, indent=2)
         line = (
             f"step {step:4d} | reward {m['mean_reward']:.3f} "
             f"| adv_std {m['advantage_std']:.3f} | signal {m['signal_rate']:.2f} "
             f"| ctx {m['prompt_len']} | {m['step_time_s']}s"
         )
+        if "grad_peak_device_mib" in m:
+            line += f" | dev peak {m['grad_peak_device_mib'] / 1024:.1f}G"
         if "eval_acc" in m:
             line += f" | eval_acc {m['eval_acc']:.3f}"
         print(line, flush=True)

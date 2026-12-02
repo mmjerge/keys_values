@@ -76,6 +76,11 @@ from keys_values.rl.grpo.loop import grpo_step
 from keys_values.rl.grpo.rollout import generate_completions
 from keys_values.utils import VerbosityLevels
 
+# Qwen3 non-thinking mode: what Qwen3's chat template appends to the assistant
+# turn with enable_thinking=False (litgpt's Qwen3 prompt style ends at
+# "<|im_start|>assistant\n", so the model would open a <think> block first).
+NO_THINK_SUFFIX = "<think>\n\n</think>\n\n"
+
 # Primary metric per task family: the scalar the evaluator returns that we
 # use as the reward (and eval score). Verified against each evaluator's
 # actual output on reference completions (countdown/travel_planning return
@@ -268,6 +273,21 @@ def main() -> None:
     )
     p.add_argument("--disable-flashinfer", action="store_true")
     p.add_argument("--access-token", default=None)
+    p.add_argument(
+        "--no-think",
+        action="store_true",
+        help="Qwen3 non-thinking mode: append an empty <think></think> block "
+        "to the assistant turn (Qwen3's enable_thinking=False), in training "
+        "and eval, so the output budget goes to the structured answer.",
+    )
+    p.add_argument(
+        "--grad-micro-batch",
+        type=int,
+        default=None,
+        help="Sequences per chunked backward pass (default: whole group in "
+        "one pass). Exact; divides the gradient-phase peak by about "
+        "G / M. See grpo_rlvr.py --grad-micro-batch.",
+    )
     args = p.parse_args()
 
     if args.disable_flashinfer:
@@ -388,7 +408,9 @@ def main() -> None:
 
     def encode(rec):
         ids = tokenizer.encode(
-            prompt_style.apply(rec["input_prompt"]), device=fabric.device
+            prompt_style.apply(rec["input_prompt"])
+            + (NO_THINK_SUFFIX if args.no_think else ""),
+            device=fabric.device,
         )
         return truncate_prompt(ids, args.truncate_prompt)
 
@@ -453,8 +475,7 @@ def main() -> None:
 
         optimizer = bnb.optim.PagedAdamW8bit(trainable, lr=args.lr)
 
-    eval_model("step 0")
-    history = []
+    history = [{"step": 0, "eval": eval_model("step 0")}]
     for step in range(1, args.steps + 1):
         t0 = time.perf_counter()
         micro_metrics = []
@@ -512,6 +533,7 @@ def main() -> None:
                     grad_scale=1.0 / args.prompts_per_update,
                     backward_tmp_gb=args.backward_tmp_gb,
                     dense_baseline=args.dense_baseline,
+                    grad_micro_batch=args.grad_micro_batch,
                     train_cache_kwargs=train_cache_kwargs,
                 )
             )
@@ -528,10 +550,13 @@ def main() -> None:
             "format": mean_format,
             "spread": frac_spread,
             "sec": dt,
+            # Mean completion length (tokens) over this update's rollouts.
+            "mean_len": sum(m["mean_completion_tokens"] for m in micro_metrics)
+            / len(micro_metrics),
         }
         mem_msg = (
             f" | primary {mean_primary:.3f} fmt {mean_format:.2f}"
-            f" spread {frac_spread:.2f}"
+            f" spread {frac_spread:.2f} len {entry['mean_len']:.0f}"
         )
         for key in ("grad_peak_device_mib", "parked_peak_mib", "parked_peak_count"):
             if key in micro_metrics[0]:
@@ -557,9 +582,12 @@ def main() -> None:
                 # this filled worker disks and killed a whole batch of runs.
                 # Off by default; final.pt is always written.
                 torch.save(gpt_model.state_dict(), out_dir / f"step{step}.pt")
+        # Rewritten after every step so a killed run keeps its history.
+        with open(out_dir / "history.json", "w") as f:
+            json.dump(history, f, indent=2)
 
     torch.save(gpt_model.state_dict(), out_dir / "final.pt")
-    eval_model("final")
+    history.append({"step": args.steps, "eval": eval_model("final")})
     with open(out_dir / "history.json", "w") as f:
         json.dump(history, f, indent=2)
     print(f"done; artifacts in {out_dir}")
