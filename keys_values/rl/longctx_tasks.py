@@ -28,7 +28,11 @@ reward is `string_match_part` of `scripts/eval/synthetic/constants.py` after
 `postprocess_pred` of `scripts/eval/evaluate.py`. RULER reads only the dev
 sets; here, training examples come from the HF `train` splits (questions AND
 distractor pool) and eval examples from `validation`, so the two never share
-a question or a document. Sources: `rajpurkar/squad_v2` (config
+a question. For qa_1 they also share no paragraph (SQuAD's splits use
+disjoint articles). For qa_2 paragraphs do overlap: HotpotQA's splits draw on
+the same Wikipedia, and 62% of validation paragraphs are in the train pool
+(89% of validation questions have at least one gold paragraph there, 57%
+both). Sources: `rajpurkar/squad_v2` (config
 `squad_v2`, SQuAD 2.0 as in RULER, unanswerable questions dropped) and
 `hotpotqa/hotpot_qa` (config `distractor`).
 

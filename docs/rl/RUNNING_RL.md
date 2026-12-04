@@ -471,9 +471,14 @@ eval code follow `grpo_helmet.py`. `--eval-only` scores the base model (or
   - Train prompts use the HF `train` split for both the questions and the
     distractor pool; eval prompts use `validation` for both, in source order,
     so the first N eval questions are RULER's first N samples. Train and eval
-    share no question and no paragraph; the training set is unbounded
-    (`--n-train`, default 512). Validation pools: 5,928 answerable SQuAD
-    questions, 7,405 HotpotQA questions.
+    share no question. qa_1 also shares no paragraph (SQuAD's splits use
+    disjoint articles). qa_2 paragraphs overlap, because both HotpotQA splits
+    draw on the same Wikipedia: 41,016 of the 66,635 validation paragraphs
+    (62%) are also in the train pool, 6,599 of the 7,405 validation questions
+    (89%) have at least one gold paragraph there and 4,206 (57%) have both.
+    So qa_2 eval measures held-out questions, not unseen documents. The
+    training set is unbounded (`--n-train`, default 512). Validation pools:
+    5,928 answerable SQuAD questions, 7,405 HotpotQA questions.
   - Two deviations from RULER: every example gets its own RNG for
     distractor sampling and shuffling (RULER's fixed-seed shuffle puts the
     gold paragraph at the same position in every sample, a shortcut a policy
@@ -489,6 +494,7 @@ eval code follow `grpo_helmet.py`. `--eval-only` scores the base model (or
   There is no training split: a question is held out iff
   `sha256(example_idx) % 100 < 20`, which gives **145 eval / 649 train at
   every length**, and all lengths of a question land on the same side.
+  `--n-train` defaults to the whole train split (649) for LongReason.
 
 ### Lengths
 

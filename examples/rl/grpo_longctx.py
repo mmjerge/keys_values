@@ -20,7 +20,9 @@ Data and rewards live in `keys_values/rl/longctx_tasks.py`:
 - ``ruler_qa1`` / ``ruler_qa2``: RULER's qa template and length filling,
   generated on the fly at --max-length (model tokenizer). Train prompts come
   from the SQuAD 2.0 / HotpotQA train splits, eval prompts from validation
-  (no shared questions or documents). Reward: RULER's ``string_match_part``
+  (no shared questions; qa_1 also shares no paragraph, but qa_2's HotpotQA
+  splits draw on the same Wikipedia, so paragraphs overlap). Reward: RULER's
+  ``string_match_part``
   (any reference contained, case-insensitive); eval also logs em / f1.
 - ``longreason``: lz1bytedance/LongReason at --max-length; questions split
   80/20 train/eval by a hash of ``example_idx`` (same side at every length).
@@ -198,9 +200,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--n-train",
         type=int,
-        default=512,
-        help="Training records (RULER: generated from the train split; "
-        "LongReason: at most 649).",
+        default=None,
+        help="Training records (default: 512 for RULER, generated from the "
+        "train split; the whole 649-question train split for LongReason).",
     )
     p.add_argument(
         "--seed",
@@ -328,6 +330,8 @@ def main() -> None:
         train_records = [] if args.eval_only else train_all[: args.n_train]
         eval_records = eval_all[: args.n_eval]
     else:
+        if args.n_train is None:
+            args.n_train = 512
         eval_records = load_ruler_qa(
             args.task, "eval", args.max_length, count_tokens, args.n_eval
         )
