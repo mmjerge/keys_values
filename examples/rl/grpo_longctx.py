@@ -74,8 +74,10 @@ from keys_values.rl.grpo.attention import (
     gradient_train_cache_kwargs,
 )
 from keys_values.rl.grpo.data_parallel import aggregate_step_metrics
-from keys_values.rl.grpo.loop import grpo_step
+from keys_values.rl.grpo.loop import grpo_step, has_signal
 from keys_values.rl.grpo.rollout import generate_completions
+from keys_values.rl.grpo.rollout_dump import RolloutDumper
+from keys_values.rl.grpo.rope import rl_position_encoding
 from keys_values.rl.longctx_tasks import (
     DEFAULT_MAX_NEW_TOKENS,
     LENGTHS,
@@ -277,6 +279,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="state_dict (final.pt) to load before evaluating; with "
         "--eval-only this scores a trained policy.",
     )
+    p.add_argument(
+        "--dump-rollouts",
+        type=int,
+        default=0,
+        help="Append the first N decoded training completions of every "
+        "step, with gold answer and reward, to <out-dir>/rollouts.jsonl "
+        "(each cut to 2000 chars). 0 = off.",
+    )
     return p
 
 
@@ -389,7 +399,9 @@ def main() -> None:
         device=fabric.device,
     )
     with fabric.init_module(empty_init=True):
-        gpt_model = GPT(config, **mha_kwargs)
+        # Standard RoPE at every width (no linear interpolation beyond
+        # block_size), the same in rollout, gradient pass and eval
+        gpt_model = GPT(config, pos_encoding=rl_position_encoding(config), **mha_kwargs)
     load_checkpoint(gpt_model, checkpoint_dir / LIT_MODEL_FNAME)
     if args.checkpoint:
         sd = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
@@ -517,6 +529,7 @@ def main() -> None:
 
     history = [{"step": 0, "eval": eval_model("step 0")}]
     write_history()
+    dumper = RolloutDumper(out_dir, args.dump_rollouts)
     rng = random.Random(args.seed)
     K = args.prompts_per_update
     micros = list(range(K))
@@ -536,16 +549,21 @@ def main() -> None:
             prompt_ids = train_enc[i].unsqueeze(0).to(fabric.device)
             prompt_lens.append(int(prompt_ids.shape[1]))
 
-            def reward_fn(p_ids, completion_ids, rec=rec):
+            def reward_fn(p_ids, completion_ids, rec=rec, k=k):
                 vals = []
+                texts = []
                 for row in completion_ids:
                     over = is_overlong(row, pad_id, args.max_new_tokens, eos_id)
                     step_overlong.append(1.0 if over else 0.0)
                     step_len.append(int((row != pad_id).sum().item()))
-                    r = score(args.task, decode(row), rec)
+                    text = decode(row)
+                    texts.append(text)
+                    r = score(args.task, text, rec)
                     step_raw.append(float(r))
                     vals.append(overlong_reward(r, over, args.overlong_penalty))
                 step_spread.append(1.0 if max(vals) - min(vals) > 1e-9 else 0.0)
+                gold = rec["answer"] if args.task == "longreason" else rec["outputs"]
+                dumper.add(texts, vals, gold=gold, micro=k, problem=rec["id"])
                 return torch.tensor(vals, dtype=torch.float32)
 
             micro_metrics.append(
@@ -563,7 +581,7 @@ def main() -> None:
                     pad_token_id=pad_id,
                     advantage_mode=args.adv_mode,
                     zero_grad=(k == 0),
-                    optimizer_step=(k == K - 1),
+                    optimizer_step=False,
                     grad_scale=1.0 / K,
                     backward_tmp_gb=args.backward_tmp_gb,
                     dense_baseline=args.dense_baseline,
@@ -572,6 +590,12 @@ def main() -> None:
                     fast_generate_chunk_size=args.fast_generate_chunk_size,
                 )
             )
+        # No optimizer step without signal: the gradient is zero, but Adam's
+        # momentum would still move the weights.
+        stepped = has_signal(micro_metrics)
+        if stepped:
+            optimizer.step()
+        dumper.flush(step)
         dt = time.perf_counter() - t0
         agg = aggregate_step_metrics(
             [
@@ -592,6 +616,7 @@ def main() -> None:
             "sec": dt,
             "prompt_len": sum(prompt_lens) // len(prompt_lens),
             **agg,
+            "optimizer_step": int(stepped),
         }
         msg = (
             f" | len {entry['mean_len']:.0f} spread {entry['spread']:.2f}"
