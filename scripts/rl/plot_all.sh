@@ -26,7 +26,9 @@ OUT="$1"
 DATA="${2:-$REPO/.agents/plots/data}"
 PYTHON="${PYTHON:-$REPO/keyval_venv/bin/python}"
 BUCKET="${BUCKET:-s3://keys-values-rl-results/runs}"
-SPECS=("$REPO/scripts/rl/plot_spec_p5b.json" "$REPO/scripts/rl/plot_spec_l40s.json")
+# plot_spec_p5b.json is the draft spec from while the p5b runs were live;
+# plot_spec_p5b_final.json covers the finished H100 runs.
+SPECS=("$REPO/scripts/rl/plot_spec_p5b_final.json" "$REPO/scripts/rl/plot_spec_l40s.json")
 
 if [[ $SYNC -eq 1 ]]; then
   unset AWS_BEARER_TOKEN_BEDROCK

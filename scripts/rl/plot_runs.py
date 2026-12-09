@@ -49,6 +49,7 @@ import math
 import os
 import re
 import sys
+import textwrap
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -73,6 +74,8 @@ STEP_RE = re.compile(r"(?:^|\]:)step\s+(\d+)\s*\|(.*)$")
 EVAL_RE = re.compile(
     r"\[eval @ ([^\]]+)\] (\S+)(?: avg@(\d+))? = ([-\d.eE]+) \(n=(\d+)\)(.*)$"
 )
+# grpo_longctx: "[eval @ step 140] ruler_qa1/32k score 0.530 (n=100) | ..."
+EVAL_LC_RE = re.compile(r"\[eval @ ([^\]]+)\] (\S+) score ([-\d.eE]+) \(n=(\d+)\)(.*)$")
 HELMET_N_RE = re.compile(r"(\d+) eval records")
 STEPS_RE = re.compile(r"--steps (\d+)")
 
@@ -122,6 +125,7 @@ class Run:
     expected_incomplete: bool = False
     status_note: str = ""
     label_note: str = ""
+    where: str = ""  # box / GPU, for within-pair wall-clock comparisons
 
     @property
     def last_step(self) -> int:
@@ -214,8 +218,13 @@ def parse_job_log(path: Path) -> dict:
         if m:
             res["n_eval"] = int(m.group(1))
         m = EVAL_RE.search(ln)
+        if not m:
+            ml = EVAL_LC_RE.search(ln)
+            if ml:
+                tag, name, score, n, rest = ml.groups()
+                m = (tag, name, None, score, n, rest)
         if m:
-            tag, name, k, score, n, rest = m.groups()
+            tag, name, k, score, n, rest = m if isinstance(m, tuple) else m.groups()
             rec = {
                 "tag": tag.strip(),
                 "set": name,
@@ -297,6 +306,20 @@ def load_run(d: Path, run: Run, eval_sets: list[str]) -> None:
     for e in _read_history(d):
         s = int(e.get("step", -1))
         ev = e.get("eval")
+        if isinstance(ev, dict) and "score" in ev:
+            # grpo_longctx: one set, {"score", "n", "mean_len", "truncated_frac"}
+            _put_eval(
+                run,
+                s,
+                single,
+                {
+                    "score": float(ev["score"]),
+                    "n": ev.get("n"),
+                    "trunc": ev.get("truncated_frac"),
+                    "len": ev.get("mean_len"),
+                },
+            )
+            continue
         if isinstance(ev, dict):
             for name, score in ev.items():
                 _put_eval(run, s, name, {"score": float(score)})
@@ -446,6 +469,7 @@ def build_experiment(exp: dict, palette: dict, idx: dict):
                 expected_incomplete=bool(r.get("expected_incomplete", False)),
                 status_note=r.get("status_note", ""),
                 label_note=r.get("label_note", ""),
+                where=r.get("where", ""),
             )
             load_run(d, run, eval_ids)
             found[r["name"]] = run if run.has_data else None
@@ -529,7 +553,24 @@ def run_is_complete(run: Run, exp: dict) -> bool:
     return run.aux or run.expected_incomplete or run.final_reached(eval_set_ids(exp))
 
 
-def save(fig, out: Path, stem: str, formats) -> list[str]:
+def save(fig, out: Path, stem: str, formats, exp=None) -> list[str]:
+    """Writes ``fig`` in each format. An experiment's ``figure_tag`` (a
+    caveat that must travel with the figure) is printed below the axes."""
+    tag = (exp or {}).get("figure_tag")
+    if tag:
+        width_in = fig.get_size_inches()[0]
+        wrapped = textwrap.fill(tag, width=max(40, int(width_in * 17)))
+        bb = fig.get_tightbbox(fig.canvas.get_renderer())
+        fig.text(
+            0.5,
+            (bb.y0 - 0.04) / fig.get_size_inches()[1],
+            wrapped,
+            ha="center",
+            va="top",
+            fontsize=6,
+            color="0.25",
+            style="italic",
+        )
     files = []
     for fmt in formats:
         p = out / f"{stem}.{fmt}"
@@ -668,7 +709,91 @@ def fig_reward(exp, arms, out, formats, xkind):
     ax.set_xlim(left=0)
     top_legend(fig, handles, ncol=2)
     tag = "a_reward_vs_step" if xkind == "step" else "b_reward_vs_hours"
-    return save(fig, out, f"{exp['id']}_{tag}", formats)
+    return save(fig, out, f"{exp['id']}_{tag}", formats, exp)
+
+
+def dense_arm(arms):
+    return next((a for a in arms if a.spec.get("kind") == "dense" and not a.oom), None)
+
+
+def seed_pairs(arms):
+    """(other arm, seed, dense run, other run) for every seed that has a
+    main run in the dense arm and in another (non-OOM) arm."""
+    d = dense_arm(arms)
+    if d is None:
+        return []
+    out = []
+    for a in arms:
+        if a is d or a.oom:
+            continue
+        for rh in a.main:
+            rd = next((r for r in d.main if r.seed == rh.seed), None)
+            if rd is not None:
+                out.append((a, rh.seed, rd, rh))
+    return out
+
+
+def pair_ratio(rd: Run, rh: Run) -> dict | None:
+    """Mean step time of ``rh`` over mean step time of ``rd`` over the
+    steps both logged (training steps only, evals excluded)."""
+    common = sorted(
+        s
+        for s in set(rd.steps) & set(rh.steps)
+        if "sec" in rd.steps[s] and "sec" in rh.steps[s]
+    )
+    if not common:
+        return None
+    md = float(np.mean([rd.steps[s]["sec"] for s in common]))
+    mh = float(np.mean([rh.steps[s]["sec"] for s in common]))
+    return {"ratio": mh / md, "dense_s": md, "other_s": mh, "steps": len(common)}
+
+
+def pair_label(exp, seed) -> str:
+    return exp.get("pair_where", {}).get(str(seed), "")
+
+
+def fig_reward_pairs(exp, arms, out, formats):
+    """(b) per seed pair: reward vs wall-clock hours, one panel per seed, so
+    wall-clock is compared only between runs on the same box and GPU group."""
+    w = int(exp.get("smooth", 5))
+    seeds = sorted({s for _, s, _, _ in seed_pairs(arms)})
+    if not seeds:
+        note(f"{exp['id']}: no dense/H2O seed pair; figure (b) skipped")
+        return []
+    n = len(seeds)
+    fig, axes = plt.subplots(
+        1, n, figsize=(min(DOUBLE_COL_IN, 1.9 * n + 0.4), 2.3), sharey=True
+    )
+    axes = np.atleast_1d(axes)
+    handles = {}
+    for ax, s in zip(axes, seeds):
+        for a in arms:
+            if a.oom:
+                continue
+            runs = [r for r in a.main if r.seed == s]
+            if not runs:
+                continue
+            tmp = Arm(spec=a.spec, color=a.color, runs=runs)
+            for h, lab in draw_arm(ax, tmp, "raw", "hours", w, raw=False):
+                handles.setdefault(a.id, (h, a.label))
+        where = pair_label(exp, s)
+        ax.set_title(f"seed {s}" + (f"\n{where}" if where else ""), fontsize=7)
+        ax.set_xlabel("Training time (h)")
+        ax.set_xlim(left=0)
+    axes[0].set_ylabel(exp.get("reward_label", "Training reward"))
+    # Panel titles sit above the axes, so the legend goes above the titles.
+    fig.tight_layout(rect=(0, 0, 1, 0.9), w_pad=1.0)
+    hs, ls = zip(*handles.values())
+    fig.legend(
+        hs,
+        ls,
+        loc="upper center",
+        bbox_to_anchor=(0.5, 1.0),
+        ncol=len(hs),
+        frameon=False,
+        handlelength=2.2,
+    )
+    return save(fig, out, f"{exp['id']}_b_reward_vs_hours", formats, exp)
 
 
 def runs_without(arms, key):
@@ -690,12 +815,24 @@ def fig_length(exp, arms, out, formats):
     )
     axes = np.atleast_1d(axes)
     handles = []
+    # Short answers (RULER, LongReason) read better in tokens than k tokens.
+    in_tokens = bool(exp.get("length_in_tokens"))
     for a in arms:
         if not a.oom:
             handles += draw_arm(
-                axes[0], a, "len", "step", w, scale=1e-3, raw=show_raw(exp, arms)
+                axes[0],
+                a,
+                "len",
+                "step",
+                w,
+                scale=1.0 if in_tokens else 1e-3,
+                raw=show_raw(exp, arms),
             )
-    axes[0].set_ylabel("Mean completion\nlength (k tokens)")
+    axes[0].set_ylabel(
+        "Mean completion\nlength (tokens)"
+        if in_tokens
+        else "Mean completion\nlength (k tokens)"
+    )
     if has_ol:
         for a in arms:
             if not a.oom:
@@ -734,7 +871,7 @@ def fig_length(exp, arms, out, formats):
     axes[-1].set_xlim(left=0)
     fig.align_ylabels(axes)
     top_legend(fig, handles + oom_handles(arms), ncol=2)
-    return save(fig, out, f"{exp['id']}_c_length_vs_step", formats)
+    return save(fig, out, f"{exp['id']}_c_length_vs_step", formats, exp)
 
 
 def _arm_tick(arm: Arm) -> str:
@@ -747,9 +884,83 @@ def _arm_tick(arm: Arm) -> str:
 
 
 def fig_cost(exp, arms, out, formats):
-    n_slots = sum(1 if a.oom else 1 + any(r.slow_decode for r in a.main) for a in arms)
-    width = max(DOUBLE_COL_IN * 0.62, min(DOUBLE_COL_IN, 1.6 + 0.62 * n_slots))
-    fig, (ax_t, ax_m) = plt.subplots(1, 2, figsize=(width, 2.3))
+    """(d) step time (box plot per arm, or per-pair H2O/dense ratio with
+    ``"cost_mode": "pair_ratio"``, or none with ``"memory_only"``) and peak
+    device memory per arm."""
+    mode = exp.get("cost_mode", "box")
+    box_faded = []
+    if mode == "memory_only":
+        fig, ax_m = plt.subplots(figsize=(SINGLE_COL_IN * 0.7, 2.3))
+    else:
+        n_slots = sum(
+            1 if a.oom else 1 + any(r.slow_decode for r in a.main) for a in arms
+        )
+        width = max(DOUBLE_COL_IN * 0.62, min(DOUBLE_COL_IN, 1.6 + 0.62 * n_slots))
+        fig, (ax_t, ax_m) = plt.subplots(1, 2, figsize=(width, 2.3))
+    if mode == "pair_ratio":
+        _draw_pair_ratio(ax_t, exp, arms)
+    elif mode == "box":
+        box_faded = _draw_step_box(ax_t, arms)
+    _draw_memory(ax_m, exp, arms)
+    limit = exp.get("device_mem_gib")
+    handles = []
+    if limit:
+        handles.append(
+            (
+                Line2D([], [], color="0.4", ls="--", lw=0.8),
+                f"device memory ({exp.get('device', '')})".replace(" ()", ""),
+            )
+        )
+    if any(box_faded):
+        handles.append(
+            (
+                Patch(facecolor="0.7", alpha=0.4, hatch="///"),
+                "pre-fix decode kernel (dense decode under-parallelized)",
+            )
+        )
+    fig.tight_layout(w_pad=1.5)
+    top_legend(fig, handles, ncol=1)
+    stem = "d_memory" if mode == "memory_only" else "d_step_time_memory"
+    return save(fig, out, f"{exp['id']}_{stem}", formats, exp)
+
+
+def _draw_pair_ratio(ax, exp, arms):
+    """One bar per seed pair: mean step time of the H2O run / mean step time
+    of the dense run of the same seed (adjacent GPUs on the same box)."""
+    pairs = seed_pairs(arms)
+    others = list(dict.fromkeys(a.id for a, _, _, _ in pairs))
+    pos, ticks, labels = 0, [], []
+    for oid in others:
+        rows = [(a, s, pair_ratio(rd, rh)) for a, s, rd, rh in pairs if a.id == oid]
+        rows = [x for x in rows if x[2]]
+        for a, s, pr in sorted(rows, key=lambda x: x[1]):
+            ax.bar(pos, pr["ratio"], width=0.6, color=a.color, alpha=0.8)
+            ax.text(
+                pos,
+                pr["ratio"],
+                f"{pr['ratio']:.2f}",
+                ha="center",
+                va="bottom",
+                fontsize=6.5,
+            )
+            # "box A GPU 0/1" -> "A 0/1" to keep tick labels apart.
+            where = pair_label(exp, s).replace("box ", "").replace("GPU ", "")
+            ticks.append(pos)
+            labels.append(f"s{s}" + (f"\n{where}" if where else ""))
+            pos += 1
+        if rows:
+            m = float(np.mean([pr["ratio"] for _, _, pr in rows]))
+            ax.axhline(m, color=rows[0][0].color, ls=":", lw=1.0)
+        pos += 0.5
+    ax.axhline(1.0, color="0.4", lw=0.8)
+    ax.set_xticks(ticks, labels, fontsize=6)
+    ax.set_ylabel("Step time ratio\nH2O / dense (same seed)")
+    ax.set_ylim(0, None)
+    ax.margins(y=0.15)
+    ax.grid(axis="x", visible=False)
+
+
+def _draw_step_box(ax_t, arms):
     pos, ticks, labels = 0, [], []
     box_data, box_pos, box_col, box_faded = [], [], [], []
     for a in arms:
@@ -796,7 +1007,10 @@ def fig_cost(exp, arms, out, formats):
         ax_t.set_xticks(ticks, labels)
     ax_t.set_ylabel("Step time (s)")
     ax_t.grid(axis="x", visible=False)
+    return box_faded
 
+
+def _draw_memory(ax_m, exp, arms):
     limit = exp.get("device_mem_gib")
     mpos, mticks, mlabels = 0, [], []
     for a in arms:
@@ -838,24 +1052,6 @@ def fig_cost(exp, arms, out, formats):
     ax_m.set_xticks(mticks, mlabels)
     ax_m.set_ylabel("Peak device memory (GiB)")
     ax_m.grid(axis="x", visible=False)
-    handles = []
-    if limit:
-        handles.append(
-            (
-                Line2D([], [], color="0.4", ls="--", lw=0.8),
-                f"device memory ({exp.get('device', '')})".replace(" ()", ""),
-            )
-        )
-    if any(box_faded):
-        handles.append(
-            (
-                Patch(facecolor="0.7", alpha=0.4, hatch="///"),
-                "pre-fix decode kernel (dense decode under-parallelized)",
-            )
-        )
-    fig.tight_layout(w_pad=1.5)
-    top_legend(fig, handles, ncol=1)
-    return save(fig, out, f"{exp['id']}_d_step_time_memory", formats)
 
 
 def base_line(exp, arms, sid):
@@ -970,7 +1166,7 @@ def fig_eval(exp, arms, out, formats):
         ax.set_xlabel("Optimizer step")
     fig.tight_layout(w_pad=1.0)
     top_legend(fig, list(handles.values()) + oom_handles(arms), ncol=3)
-    return save(fig, out, f"{exp['id']}_e_eval_vs_step", formats)
+    return save(fig, out, f"{exp['id']}_e_eval_vs_step", formats, exp)
 
 
 # -------------------------------------------------------------------- tables
@@ -986,7 +1182,8 @@ def summarize_arm(exp: dict, arm: Arm) -> dict:
     last = sorted({r.last_step for r in runs})
     ms = {r.max_steps for r in runs if r.max_steps}
     if complete:
-        status = f"final (step {max(ms) if ms else last[-1]})"
+        lab = "/".join(str(x) for x in sorted(ms)) if ms else str(last[-1])
+        status = f"final (step {lab})"
     else:
         lab = "/".join(str(s) for s in last)
         kind = next((r.status_note for r in runs if r.status_note), "partial")
@@ -1014,7 +1211,49 @@ def summarize_arm(exp: dict, arm: Arm) -> dict:
         if vals:
             step0[sid] = float(np.mean(vals))
     peaks = [p for p in (r.peak_gib() for r in runs) if p is not None]
+    # Each run's own last eval (its final eval if it reached one); seeds may
+    # have trained for different numbers of steps.
+    final, final_steps = {}, []
+    for r in runs:
+        ev = [k for k in r.evals if k > 0]
+        if ev:
+            final_steps.append(r.max_steps if r.final_reached(sets) else max(ev))
+    for sid in sets:
+        vals = []
+        for r in runs:
+            ev = [k for k in r.evals if k > 0 and sid in r.evals[k]]
+            if ev:
+                k = r.max_steps if r.final_reached(sets) else max(ev)
+                vals.append(r.evals[k][sid]["score"])
+        if vals:
+            final[sid] = _mean_std(vals)
+    at_steps = {}
+    for k in exp.get("table_eval_steps", []):
+        for sid in sets:
+            if runs and all(sid in r.evals.get(k, {}) for r in runs):
+                at_steps.setdefault(k, {})[sid] = _mean_std(
+                    [r.evals[k][sid]["score"] for r in runs]
+                )
+    step0_all = {
+        sid: _mean_std(
+            [r.evals[0][sid]["score"] for r in runs if sid in r.evals.get(0, {})]
+        )
+        for sid in sets
+        if any(sid in r.evals.get(0, {}) for r in runs)
+    }
+    n0 = {
+        sid: next(
+            (r.evals[0][sid].get("n") for r in runs if sid in r.evals.get(0, {})),
+            None,
+        )
+        for sid in sets
+    }
     return {
+        "final": final,
+        "final_steps": sorted(set(final_steps)),
+        "at_steps": at_steps,
+        "step0_all": step0_all,
+        "n0": n0,
         "oom": False,
         "status": status,
         "complete": complete,
@@ -1026,6 +1265,16 @@ def summarize_arm(exp: dict, arm: Arm) -> dict:
         "seeds": sorted({r.seed for r in runs}),
         "step0": step0,
     }
+
+
+def _mean_std(vals):
+    """(mean, sample std or None, count)."""
+    v = np.asarray(vals, dtype=float)
+    return (
+        float(v.mean()),
+        float(v.std(ddof=1)) if len(v) >= 2 else None,
+        len(v),
+    )
 
 
 def fmt_score(t, nseeds_total):
@@ -1056,6 +1305,11 @@ def build_table(exp, arms, base_extra_ev):
     sums = [(a, summarize_arm(exp, a)) for a in arms]
     header = ["Arm", "Cache", "Seeds", "Status", "Eval step"]
     header += [_n_header(exp, s, [x for _, x in sums]) for s in sets]
+    fpr = bool(exp.get("final_per_run"))
+    if fpr:
+        header += [f"{eval_set_label(exp, s)}, final eval of each run" for s in sets]
+        header += ["Final eval steps"]
+    nfx = len(sets) + 1 if fpr else 0
     header += ["Eval trunc.", "Peak mem (GiB)"]
     rows = [header]
     dash = "–"
@@ -1065,7 +1319,9 @@ def build_table(exp, arms, base_extra_ev):
         if s["oom"]:
             lab = a.spec.get("oom_label", "OOM")
             rows.append(
-                [a.label, cache, dash, lab, dash] + [dash] * len(sets) + [dash, oom_mem]
+                [a.label, cache, dash, lab, dash]
+                + [dash] * (len(sets) + nfx)
+                + [dash, oom_mem]
             )
             continue
         nseed = len(s["seeds"])
@@ -1080,6 +1336,12 @@ def build_table(exp, arms, base_extra_ev):
             fmt_score(s["scores"][sid], nseed) if sid in s["scores"] else dash
             for sid in sets
         ]
+        if fpr:
+            cells += [
+                fmt_score(s["final"][sid], nseed) if sid in s["final"] else dash
+                for sid in sets
+            ]
+            cells.append("/".join(str(x) for x in s["final_steps"]) or dash)
         cells.append(f"{s['trunc']:.2f}" if s["trunc"] is not None else "n/a")
         cells.append(f"{s['peak']:.1f}" if s["peak"] is not None else "n/a")
         rows.append(cells)
@@ -1088,6 +1350,7 @@ def build_table(exp, arms, base_extra_ev):
         rows.append(
             [exp.get("base_reference_label", "Base model"), "", "", "reference", "0"]
             + [f"{ref[sid]:.3f}" if sid in ref else dash for sid in sets]
+            + [dash] * nfx
             + [dash, dash]
         )
     for a, s in sums:
@@ -1104,6 +1367,7 @@ def build_table(exp, arms, base_extra_ev):
                     f"{s['step0'][sid]:.3f}" if sid in s["step0"] else dash
                     for sid in sets
                 ]
+                + [dash] * nfx
                 + [dash, dash]
             )
     extra = []
@@ -1151,11 +1415,12 @@ def _tex(s: str) -> str:
     s = s.replace("\\", "\\textbackslash{}")
     for c in "&%_#$":
         s = s.replace(c, "\\" + c)
+    s = s.replace("Δ", "$\\Delta$").replace("−", "$-$")
     return s.replace(" ± ", " $\\pm$ ").replace("–", "--").replace(">", "$>$")
 
 
-def tex_table(rows) -> str:
-    cols = "l" * 4 + "r" * (len(rows[0]) - 4)
+def tex_table(rows, nleft: int = 4) -> str:
+    cols = "l" * nleft + "r" * (len(rows[0]) - nleft)
     out = [f"\\begin{{tabular}}{{{cols}}}", "\\toprule"]
     out.append(" & ".join(_tex(c) for c in rows[0]) + " \\\\")
     out.append("\\midrule")
@@ -1164,10 +1429,94 @@ def tex_table(rows) -> str:
     return "\n".join(out)
 
 
+def fixed_step_table(exp, arms, sums):
+    """Rows (header first) of eval scores at the spec's ``table_eval_steps``,
+    or [] when the spec has none."""
+    steps = exp.get("table_eval_steps", [])
+    if not steps:
+        return []
+    sets = eval_set_ids(exp)
+    hdr = ["Arm", "Seeds"] + [
+        f"{eval_set_label(exp, sid)} @ step {k}" for k in steps for sid in sets
+    ]
+    rows = [hdr]
+    for a in arms:
+        s = sums[a.id]
+        if s["oom"]:
+            continue
+        nseed = len(s["seeds"])
+        rows.append(
+            [a.label, ",".join(str(x) for x in s["seeds"])]
+            + [
+                (
+                    fmt_score(s["at_steps"][k][sid], nseed)
+                    if sid in s["at_steps"].get(k, {})
+                    else "–"
+                )
+                for k in steps
+                for sid in sets
+            ]
+        )
+    return rows
+
+
+def step0_table(exp, arms):
+    """(rows, sums) of a base-model-only table: the step-0 eval of each arm
+    (training curves of these runs are not reported)."""
+    sets = eval_set_ids(exp)
+    sums = {a.id: summarize_arm(exp, a) for a in arms}
+    hdr = ["Arm", "Cache", "Seeds"]
+    for sid in sets:
+        n = next((s["n0"].get(sid) for s in sums.values() if not s["oom"]), None)
+        hdr.append(
+            f"{eval_set_label(exp, sid)}, step 0 = base model"
+            + (f" (n={n})" if n else "")
+        )
+    rows = [hdr]
+    for a in arms:
+        s = sums[a.id]
+        if s["oom"]:
+            rows.append(
+                [a.label, a.spec.get("cache", ""), "–"]
+                + [a.spec.get("oom_label", "OOM")] * len(sets)
+            )
+            continue
+        nseed = len(s["seeds"])
+        rows.append(
+            [a.label, a.spec.get("cache", ""), ",".join(str(x) for x in s["seeds"])]
+            + [
+                (
+                    fmt_score(s["step0_all"][sid], nseed)
+                    if sid in s["step0_all"]
+                    else "–"
+                )
+                for sid in sets
+            ]
+        )
+    return rows, sums
+
+
 def write_tables(exp, arms, base_extra_ev, out):
+    stem = f"{exp['id']}_f_final_eval"
+    if exp.get("table_mode") == "step0":
+        rows, sums = step0_table(exp, arms)
+        stem = f"{exp['id']}_f_base_eval"
+        (out / f"{stem}.md").write_text(md_table(rows) + "\n")
+        (out / f"{stem}.tex").write_text(tex_table(rows, nleft=3) + "\n")
+        return [f"{stem}.md", f"{stem}.tex"], sums
     rows, extra, sums = build_table(exp, arms, base_extra_ev)
     md = [md_table(rows)]
     tex = [tex_table(rows)]
+    fixed = fixed_step_table(exp, arms, sums)
+    if fixed:
+        md += [
+            "",
+            "Eval at fixed steps (mean ± std across seeds; – = no eval at that "
+            "step in every seed of the arm):",
+            "",
+            md_table(fixed),
+        ]
+        tex += ["", "% eval at fixed steps", tex_table(fixed, nleft=2)]
     if extra:
         md += [
             "",
@@ -1180,7 +1529,6 @@ def write_tables(exp, arms, base_extra_ev, out):
             "% eval-only jobs on additional sets (final checkpoints)",
             tex_table(extra),
         ]
-    stem = f"{exp['id']}_f_final_eval"
     (out / f"{stem}.md").write_text("\n".join(md) + "\n")
     (out / f"{stem}.tex").write_text("\n".join(tex) + "\n")
     return [f"{stem}.md", f"{stem}.tex"], sums
@@ -1247,6 +1595,8 @@ def fig_summary(loaded, out, formats, stem):
             if prim not in s["scores"] or s["peak"] is None:
                 continue
             y = s["scores"][prim][0]
+            if exp.get("final_per_run") and prim in s["final"]:
+                y = s["final"][prim][0]
             filled = s["complete"]
             ax.plot(
                 [s["peak"]],
@@ -1282,10 +1632,10 @@ def fig_summary(loaded, out, formats, stem):
         ax.axvline(lim, color="0.4", ls="--", lw=0.8)
         ax.text(
             lim,
-            1.0,
+            0.02,
             f" {dev}",
             rotation=90,
-            va="top",
+            va="bottom",
             ha="right",
             fontsize=6.5,
             transform=ax.get_xaxis_transform(),
@@ -1310,6 +1660,123 @@ def fig_summary(loaded, out, formats, stem):
         borderaxespad=0,
     )
     return save(fig, out, stem, formats)
+
+
+def write_main_summary(loaded, out):
+    """Main results table over every experiment with a ``summary`` block:
+    one row per (task, arm, eval step) with the primary-set score (mean ±
+    std across seeds), the step-0 score, peak memory and the H2O/dense step
+    time ratio of same-seed pairs. Returns (files, caption)."""
+    hdr = [
+        "Task",
+        "Arm",
+        "Eval",
+        "Eval step",
+        "Score (mean ± std)",
+        "Seeds",
+        "Step 0 (base)",
+        "Δ vs step 0",
+        "Peak mem (GiB)",
+        "Step time H2O/dense",
+    ]
+    rows = [hdr]
+    for exp, arms, sums in loaded:
+        cfg = exp.get("summary")
+        if not cfg:
+            continue
+        sid = exp.get("primary_eval", (eval_set_ids(exp) or [None])[0])
+        ratios = {}
+        if cfg.get("step_time_ratio"):
+            for a, _, rd, rh in seed_pairs(arms):
+                pr = pair_ratio(rd, rh)
+                if pr:
+                    ratios.setdefault(a.id, []).append(pr["ratio"])
+        nnote = ""
+        for a in arms:
+            sa = sums[a.id]
+            n = None
+            if not sa["oom"]:
+                n = sa.get("n0", {}).get(sid) or (sa["n"].get(sid) or (None,))[0]
+            if n:
+                nnote = f" (n={n})"
+                break
+        evlab = eval_set_label(exp, sid) + nnote
+        task = cfg.get("task", exp.get("short", exp["id"]))
+        for k in cfg.get("steps", ["final"]):
+            for a in arms:
+                s = sums[a.id]
+                if s["oom"]:
+                    if k == cfg.get("steps", ["final"])[0]:
+                        rows.append(
+                            [task, a.label, evlab, "–", a.spec.get("oom_label", "OOM")]
+                            + ["–"] * 5
+                        )
+                    continue
+                if k == "final":
+                    t = s["final"].get(sid)
+                    step_lab = "/".join(str(x) for x in s["final_steps"])
+                    if len(s["final_steps"]) > 1:
+                        step_lab += " (final of each seed)"
+                    else:
+                        step_lab += " (final)"
+                else:
+                    t = s["at_steps"].get(k, {}).get(sid)
+                    step_lab = str(k)
+                if t is None:
+                    continue
+                nseed = len(s["seeds"])
+                base = s["step0_all"].get(sid)
+                ref = exp.get("base_reference", {}).get(sid)
+                if base is not None:
+                    b_txt = fmt_score(base, nseed)
+                    b_val = base[0]
+                elif ref is not None:
+                    b_txt = f"{ref:.3f} (separate base eval)"
+                    b_val = ref
+                else:
+                    b_txt, b_val = "–", None
+                d_txt = f"{t[0] - b_val:+.3f}" if b_val is not None else "–"
+                if a.spec.get("kind") == "dense":
+                    r_txt = "1 (reference)" if ratios else "–"
+                elif a.id in ratios:
+                    rr = ratios[a.id]
+                    r_txt = f"{np.mean(rr):.2f}"
+                    if len(rr) > 1:
+                        r_txt += f" ({min(rr):.2f}–{max(rr):.2f}, {len(rr)} pairs)"
+                else:
+                    r_txt = cfg.get("ratio_note", "n/a")
+                rows.append(
+                    [
+                        task,
+                        a.label,
+                        evlab,
+                        step_lab,
+                        fmt_score(t, nseed),
+                        str(nseed),
+                        b_txt,
+                        d_txt,
+                        f"{s['peak']:.1f}" if s["peak"] is not None else "n/a",
+                        r_txt,
+                    ]
+                )
+    if len(rows) == 1:
+        return [], ""
+    stem = "summary_main_results"
+    (out / f"{stem}.md").write_text(md_table(rows) + "\n")
+    (out / f"{stem}.tex").write_text(tex_table(rows, nleft=4) + "\n")
+    cap = (
+        "Main results table (markdown and LaTeX booktabs). Score = primary eval "
+        "set, mean ± sample std (ddof=1) across seeds, at each seed's final eval "
+        "('final') or at a fixed step shared by all seeds. Step 0 = the eval "
+        "before any update (the base model under that arm's KV cache); "
+        "Δ = score − step 0. Peak mem = max gradient-phase peak (torch allocator) "
+        "over steps and seeds. Step time H2O/dense = mean over same-seed pairs of "
+        "(mean H2O step time / mean dense step time over the steps both logged); "
+        "each pair ran at the same time on adjacent GPUs of one box, with the same "
+        "code and kernel; the range is min–max over pairs. Rows with n/a or – "
+        "have no like-for-like timing (see the per-experiment captions)."
+    )
+    return [f"{stem}.md", f"{stem}.tex"], cap
 
 
 # ------------------------------------------------------------------ captions
@@ -1353,7 +1820,7 @@ def caption_prefix(exp, arms, snapshot, force_partial):
     return f"Data: S3 snapshot {snapshot}. "
 
 
-def write_captions(out, snapshot, entries, force_partial):
+def write_captions(out, snapshot, entries, force_partial, notes=()):
     lines = [
         "# Figure and table captions",
         "",
@@ -1361,6 +1828,8 @@ def write_captions(out, snapshot, entries, force_partial):
         f"{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%MZ')} by "
         "`scripts/rl/plot_runs.py`.",
     ]
+    for n in notes:
+        lines += ["", n]
     if force_partial or any(p for _, _, p in entries):
         lines += [
             "",
@@ -1424,6 +1893,30 @@ def experiment_captions(exp, arms, files, snapshot, force_partial):
         if any(a.oom for a in arms)
         else ""
     )
+    base_e = (
+        " Dashed line: base-model reference."
+        if any(base_line(exp, arms, sid) for sid in eval_set_ids(exp))
+        else " The step-0 point of each arm is the base model under that arm's KV "
+        "cache (before any update)."
+    )
+    fpr_f = (
+        " 'final eval of each run' = the mean ± std of each seed's own final "
+        "eval; seeds trained for different numbers of steps ('Final eval "
+        "steps'), so this differs from the shared-step columns."
+        if exp.get("final_per_run")
+        else ""
+    )
+    fixed_f = (
+        " The second table gives the eval at fixed steps "
+        f"({', '.join(map(str, exp['table_eval_steps']))}) for every arm that "
+        "has it in all seeds."
+        if exp.get("table_eval_steps")
+        else ""
+    )
+    trunc_f = exp.get(
+        "eval_trunc_note",
+        "fraction of eval samples that ran out of budget inside <think>",
+    )
     no_ol = runs_without(arms, "overlong") if arms_have(arms, "overlong") else []
     no_ol_txt = (
         " Truncation not logged for: "
@@ -1441,7 +1934,7 @@ def experiment_captions(exp, arms, files, snapshot, force_partial):
         ),
         "c": (
             f"{pre}{title}. Top: mean completion length of the training rollouts "
-            "(k tokens). Bottom (where logged): rollouts that hit the generation "
+            f"({'tokens' if exp.get('length_in_tokens') else 'k tokens'}). Bottom (where logged): rollouts that hit the generation "
             f"cutoff without EOS (%).{no_ol_txt} {lines} Runs: {runs}{notes}"
         ),
         "d": (
@@ -1454,20 +1947,59 @@ def experiment_captions(exp, arms, files, snapshot, force_partial):
         ),
         "e": (
             f"{pre}{title}. Eval score vs optimizer step, one panel per eval set; "
-            "the last point of a completed run is its final eval. Dashed line: "
-            f"base-model reference. {eval_seed_txt}No smoothing. Runs: {runs}{notes}"
+            "the last point of a completed run is its final eval."
+            f"{base_e} {eval_seed_txt}No smoothing. Runs: {runs}{notes}"
         ),
         "f": (
             f"{pre}{title}. Final-eval table (markdown and LaTeX booktabs). Scores "
             "are mean ± sample std (ddof=1) across seeds at the latest eval step "
             "shared by all seeds of the arm; n = problems per set (avg@k = samples "
             "per problem). 'step k (partial)' = the run has not reached its final "
-            "eval and the latest eval is shown. 'Eval trunc.' = fraction of eval "
-            "samples that ran out of budget inside <think> (mean over sets and "
-            "seeds). Peak mem = max gradient-phase peak over steps and seeds. "
-            f"Runs: {runs}{notes}"
+            f"eval and the latest eval is shown.{fpr_f}{fixed_f} 'Eval trunc.' = "
+            f"{trunc_f} (mean over sets and seeds). Peak mem = max gradient-phase "
+            f"peak over steps and seeds. Runs: {runs}{notes}"
         ),
     }
+    if exp.get("hours_mode") == "per_pair":
+        caps["b"] = (
+            f"{pre}{title}. {rlab} vs cumulative training wall-clock time (sum of "
+            "logged step times; eval time excluded), one panel per seed. Each "
+            "panel holds the dense and the H2O run of one seed, which ran at the "
+            "same time on adjacent GPUs of the same box and GPU group, so "
+            "wall-clock is compared only within a panel; GPU speed differs "
+            "between boxes and GPU groups, so hours are not comparable across "
+            f"panels. {lines} Runs: {runs}{notes}"
+        )
+    if exp.get("cost_mode") == "pair_ratio":
+        caps["d"] = (
+            f"{pre}{title}. Left: per seed pair, mean training step time of the "
+            "H2O run divided by that of the dense run of the same seed (same box, "
+            "adjacent GPUs of the same group, same code and kernel), over the "
+            "steps both runs logged; evals excluded. Dotted line: mean over "
+            "pairs; solid line at 1 = same speed. Tick 'sN / A 0/1' = seed N, "
+            "box A, dense on GPU 0 and H2O on GPU 1. Absolute step times are not "
+            "shown because GPU speed differs between boxes and GPU groups; it "
+            "also differs between neighbouring GPUs, which is the likely cause "
+            "of the spread of the ratio across pairs. "
+            "Right: peak device memory of the gradient phase (GiB, torch "
+            "allocator, `grad_peak_device_mib`), max over steps; black dots = "
+            f"per seed. Dashed line: device memory.{oom_d} Runs: {runs}{notes}"
+        )
+    elif exp.get("cost_mode") == "memory_only":
+        caps["d"] = (
+            f"{pre}{title}. Peak device memory of the gradient phase (GiB, torch "
+            "allocator, `grad_peak_device_mib`), max over steps; black dots = "
+            "per seed. Dashed line: device memory. Step time is not shown: the "
+            "arms ran different code, so their wall-clock is not comparable."
+            f"{oom_d} Runs: {runs}{notes}"
+        )
+    if exp.get("table_mode") == "step0":
+        caps["f"] = (
+            f"{pre}{title}. Base-model table (markdown and LaTeX booktabs): the "
+            "step-0 eval of each arm, before any update, i.e. the base model "
+            "under that arm's KV cache; mean ± sample std (ddof=1) across seeds. "
+            f"Training results of these runs are not reported. Runs: {runs}{notes}"
+        )
     entries = []
     for key, fl in files.items():
         if fl:
@@ -1513,39 +2045,56 @@ def main(argv=None) -> int:
     idx = index_dirs(args.data) if args.data.is_dir() else {}
     if not idx:
         note(f"no run directories under {args.data}")
-    loaded, entries, specs = [], [], []
+    loaded, entries, specs, cap_notes = [], [], [], []
     for sp in args.spec:
         spec = json.loads(sp.read_text())
         specs.append(spec.get("name", sp.stem))
         palette = spec.get("palette", {})
+        cap_notes += spec.get("caption_notes", [])
         for exp in spec["experiments"]:
             arms, _ = build_experiment(exp, palette, idx)
             if not arms:
                 note(f"experiment {exp['id']}: no data yet; skipped")
                 continue
-            files = {
-                "a": fig_reward(exp, arms, args.out, formats, "step"),
-                "b": fig_reward(exp, arms, args.out, formats, "hours"),
-                "c": fig_length(exp, arms, args.out, formats),
-                "d": fig_cost(exp, arms, args.out, formats),
-                "e": fig_eval(exp, arms, args.out, formats),
-            }
+            figs = exp.get("figures", "abcde")
+            files = {}
+            if "a" in figs:
+                files["a"] = fig_reward(exp, arms, args.out, formats, "step")
+            if "b" in figs:
+                files["b"] = (
+                    fig_reward_pairs(exp, arms, args.out, formats)
+                    if exp.get("hours_mode") == "per_pair"
+                    else fig_reward(exp, arms, args.out, formats, "hours")
+                )
+            if "c" in figs:
+                files["c"] = fig_length(exp, arms, args.out, formats)
+            if "d" in figs:
+                files["d"] = fig_cost(exp, arms, args.out, formats)
+            if "e" in figs:
+                files["e"] = fig_eval(exp, arms, args.out, formats)
             tfiles, sums = write_tables(exp, arms, base_extra(exp, idx), args.out)
             files["f"] = tfiles
             loaded.append((exp, arms, sums))
             entries += experiment_captions(exp, arms, files, snapshot, args.partial)
     if loaded:
+        tfiles, tcap = write_main_summary(loaded, args.out)
+        if tfiles:
+            entries.append((tfiles, f"Data: S3 snapshot {snapshot}. {tcap}", False))
+        in_g = [x for x in loaded if x[0].get("in_summary_figure", True)]
         stem = "summary_" + "_".join(specs) + "_g_memory_vs_score"
-        gfiles = fig_summary(loaded, args.out, formats, stem)
+        gfiles = fig_summary(in_g, args.out, formats, stem) if in_g else []
         if gfiles:
             parts = []
-            for exp, arms, sums in loaded:
+            for exp, arms, sums in in_g:
                 prim = exp.get("primary_eval", (eval_set_ids(exp) or ["?"])[0])
                 pts = []
                 for a in arms:
                     s = sums[a.id]
                     if s["oom"]:
                         pts.append(f"{a.label} OOM")
+                    elif exp.get("final_per_run") and prim in s["final"]:
+                        fs = "/".join(str(x) for x in s["final_steps"])
+                        pts.append(f"{a.label} final eval of each seed (steps {fs})")
                     elif prim in s["scores"]:
                         pts.append(
                             f"{a.label} step {s['eval_step']} ({'final' if s['complete'] else 'partial'})"
@@ -1563,7 +2112,8 @@ def main(argv=None) -> int:
             cap = (
                 f"{pre}Peak gradient-phase device memory (GiB) vs eval score on each "
                 "experiment's primary eval set, at the latest eval step shared by all "
-                "seeds of an arm (seed mean). Marker shape = experiment, color = arm "
+                "seeds of an arm, or at each seed's own final eval where noted (seed "
+                "mean). Marker shape = experiment, color = arm "
                 "(dense; H2O by cache size K). Filled = final eval, hollow = latest "
                 "eval of an unfinished run. X at the device limit = arm runs out of "
                 "memory (no score). Dashed verticals: device memory. Experiments "
@@ -1572,7 +2122,7 @@ def main(argv=None) -> int:
                 + "."
             )
             entries.append((gfiles, cap, partial))
-    write_captions(args.out, snapshot, entries, args.partial)
+    write_captions(args.out, snapshot, entries, args.partial, cap_notes)
     print(
         f"wrote {sum(len(f) for f, _, _ in entries)} files + CAPTIONS.md to {args.out}"
     )

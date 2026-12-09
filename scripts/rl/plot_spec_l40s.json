@@ -19,6 +19,8 @@
       "primary_eval": "aime24",
       "base_reference": {"aime24": 0.483, "aime25": 0.383},
       "base_reference_label": "base model (32k)",
+      "table_eval_steps": [100, 200],
+      "summary": {"task": "Polaris math 32k (L40S)", "steps": [100, 200], "ratio_note": "n/a (dense used the pre-fix decode kernel)"},
       "arms": [
         {
           "id": "dense", "kind": "dense", "label": "Dense", "cache": "dense, 33792", "steps": 100,
