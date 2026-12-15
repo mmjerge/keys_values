@@ -855,7 +855,7 @@ class RoPEArgs:
         for val, name in should_be_none:
             if val is not None:
                 raise ValueError(
-                    f" If rope.yarn_variant == {self.yarn_variant}, then "
+                    f"If rope.yarn_variant == {self.yarn_variant}, then "
                     f"rope.{name} must not be given"
                 )
 

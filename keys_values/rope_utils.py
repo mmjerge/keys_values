@@ -107,7 +107,10 @@ def get_cos_sin_for_rope(
         device (torch.device, optional): Device for tensor allocations.
         base (int, optional): Base for computing inverse frequencies.
         condense_ratio (int, optional): Ratio to condense the position indices.
-        extra_config (dict, optional): Configuration parameters for frequency adjustments (used by Llama 3.1 and 3.2)
+        extra_config (dict, optional): Frequency adjustments. "factor" alone gives
+            linear interpolation; with "original_max_seq_len", "low_freq_factor",
+            "high_freq_factor" Llama-3 adjusted RoPE; with "beta_fast",
+            "beta_slow" (plus "truncate", "mscale", "mscale_all_dim") static YaRN
 
     Returns:
         Tuple[torch.Tensor, torch.Tensor]: Cosine and sine values for RoPE.

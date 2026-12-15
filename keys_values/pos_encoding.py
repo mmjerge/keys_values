@@ -397,7 +397,7 @@ class DynamicYaRNPositionEncoding(LinearPositionEncoding):
 
 def _config_and_extra_config_for_static_yarn(
     config: Config,
-    factor: Optional[int],
+    factor: Optional[float],
     original_max_seq_len: Optional[int],
     beta_slow: Optional[float],
     beta_fast: Optional[float],
@@ -464,7 +464,7 @@ class StaticYaRNPositionEncoding(LinearPositionEncoding):
     def __init__(
         self,
         config: Config,
-        factor: Optional[int] = None,
+        factor: Optional[float] = None,
         original_max_seq_len: Optional[int] = None,
         beta_slow: Optional[float] = None,
         beta_fast: Optional[float] = None,
@@ -526,26 +526,14 @@ def position_encoding_factory(
     elif yarn_variant == "static":
         return StaticYaRNPositionEncoding(config, **kwargs)
     else:
-        factor = kwargs.pop("factor", None)
-        if factor is None and config.rope_adjustments is not None:
-            factor = config.rope_adjustments.get("factor")
-        original_max_seq_len = kwargs.pop("original_max_seq_len", None)
-        if original_max_seq_len is None and config.rope_adjustments is not None:
-            original_max_seq_len = config.rope_adjustments.get("original_max_seq_len")
-        if factor is not None and original_max_seq_len is not None:
-            _config, _ = _config_and_extra_config_for_static_yarn(
-                config=config,
-                factor=factor,
-                original_max_seq_len=original_max_seq_len,
-                beta_slow=None,
-                beta_fast=None,
-                truncate=None,
-                mscale=None,
-                mscale_all_dim=None,
-            )
+        ra = dict(config.rope_adjustments or {})
+        for name in ("factor", "original_max_seq_len"):
+            val = kwargs.pop(name, None)
+            if val is not None:
+                ra[name] = val
+        if ra != (config.rope_adjustments or {}):
+            config = replace(config, rope_adjustments=ra)
+        if "original_max_seq_len" in ra:
+            return AdjustedPositionEncoding(config, **kwargs)
         else:
-            _config = config
-        if original_max_seq_len is not None:
-            return AdjustedPositionEncoding(_config, **kwargs)
-        else:
-            return LinearPositionEncoding(_config, **kwargs)
+            return LinearPositionEncoding(config, **kwargs)

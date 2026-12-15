@@ -921,15 +921,17 @@ Position encoding can be configured by arguments starting with `--rope`. In
 terms of adjusting `RoPE` for sequence length, we support different techniques:
 
 * If `rope.yarn_variant == "none"`, we use adjusted RoPE of Llama-3 type (if
-  `original_max_seq_len` is given) or linear interpolation with a fixed
-  scale factor (if `original_max_seq_len` is not given). In either case, a fixed
-  attention scale factor is used. Uses `rope.factor`, `rope.original_max_seq_len`
-  if given.
+  `original_max_seq_len` is given) or linear interpolation (if
+  `original_max_seq_len` is not given). The interpolation factor is `rope.factor`
+  or `config.rope_adjustments["factor"]`; if neither is given, it is
+  `max(width / block_size, 1)` for the current maximum sequence length `width`.
+  A fixed attention scale factor is used. Uses `rope.factor`,
+  `rope.original_max_seq_len` if given.
 * If `rope.yarn_variant == "dynamic"`, we use dynamic YaRN, where both scale
   factor and attention scale factor are variable, depending on the current
   maximum sequence length (which is in general different from the maximum
-  sequence length the model was pre-trained for). Uses `rope.factor`,
-  `rope.original_max_seq_len`, `rope.yarn_beta_slow`, `yarn_beta_fast` if
+  sequence length the model was pre-trained for). Uses
+  `rope.original_max_seq_len`, `rope.yarn_beta_slow`, `rope.yarn_beta_fast` if
   given.
 * If `rope.yarn_variant == "static"`, we use static YaRN, where scale factor
   and attention scale factor are fixed. Inverse frequencies are blended
