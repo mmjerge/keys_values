@@ -42,6 +42,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from longqa_task import build_dataset, left_pad  # noqa: E402
 
 from keys_values.finetune.args import KVCacheArgs, SDPAArgs
+from keys_values.finetune.longcontext_full import get_mha_and_cache_kwargs
 from keys_values.finetune.utils import load_checkpoint
 from keys_values.rl.runtime import SingleDevice
 from keys_values.config import Config
@@ -54,9 +55,11 @@ from keys_values.kvcache.factory import (
 from keys_values.model import GPT
 from keys_values.rl.grpo.loop import create_rollout_inference
 from keys_values.rl.grpo.rollout import generate_completions
-from keys_values.rl.grpo.rope import (
-    rl_mha_and_cache_kwargs,
-    rl_position_encoding,
+from keys_values.pos_encoding import position_encoding_factory
+from keys_values.rl.grpo.attention import (
+    add_rope_arguments,
+    check_rl_rope,
+    rope_args_from_cli,
 )
 
 
@@ -90,12 +93,9 @@ def eval_accuracy(
     # FlexAttention otherwise; the fast single-token graph runs FlexAttention
     # with these kv_lens. Also updates `ckw`: the caches build
     # their own MHA.
-    # Standard RoPE at every width (rl_position_encoding, #204): the
-    # caches share the model's encoding object.
-    mha_kwargs = rl_mha_and_cache_kwargs(
+    get_mha_and_cache_kwargs(
         attention_forward_temp_size_gb=None,
         config=config,
-        pos_encoding=gpt_model.mha.pos_encoding,
         kv_cache=KVCacheArgs(
             name=cache_name,
             cache_length=cache_length,
@@ -107,8 +107,11 @@ def eval_accuracy(
             flex_extend_kv=False,
             flashinfer_attention=not args.disable_flashinfer,
         ),
+        rope=rope_args_from_cli(args),
         devices=1,
     )
+    # The caches share the model's encoding object
+    ckw["pos_encoding"] = gpt_model.mha.pos_encoding
     gpt_model.assign_kv_caches(
         KVCacheFactory.create(
             gpt_model=gpt_model,
@@ -183,7 +186,9 @@ def main() -> None:
         "False)), e.g. for GQA group sizes they reject; H2O chunks then use "
         "the 2x FlexAttention baseline on CUDA.",
     )
+    add_rope_arguments(p)
     args = p.parse_args()
+    rope = rope_args_from_cli(args)
 
     budgets = [int(x) for x in args.h2o_budgets.split(",")]
     task_modes = [t.strip() for t in args.tasks.split(",")]
@@ -207,7 +212,10 @@ def main() -> None:
     eos_id = int(tokenizer.eos_id) if tokenizer.eos_id is not None else None
 
     with fabric.init_module(empty_init=True):
-        gpt_model = GPT(config, pos_encoding=rl_position_encoding(config))
+        gpt_model = GPT(
+            config,
+            pos_encoding=position_encoding_factory(config, **rope.kwargs_for_factory()),
+        )
     check_valid_checkpoint_dir(checkpoint_dir)
     load_checkpoint(gpt_model, checkpoint_dir / LIT_MODEL_FNAME)
     gpt_model.to(fabric.device)
@@ -250,6 +258,7 @@ def main() -> None:
         lens = [int(e.prompt_ids.size(0)) for e in examples]
         max_len = max(lens)
         dense_cl = max_len + args.max_new_tokens + 8
+        check_rl_rope(config, rope, max_len + args.max_new_tokens)
         print(f"### task={mode}  (actual_ctx max={max_len})")
         hdr = f"{'policy':>28} {'budget':>7} | {'accuracy':>8}"
         print(hdr)

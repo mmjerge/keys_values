@@ -365,6 +365,19 @@ the second.
   grows to ~8 GB (4B) / ~16 GB (8B). Step and eval time grow with cutoff and
   model size; plan for multi-week runs at 64k.
 
+### RoPE beyond block_size
+
+All RL drivers take `--rope-yarn-variant {none,static}` (default `none`),
+`--rope-factor` and `--rope-original-max-seq-len`, which build one
+`RoPEArgs` for rollout, gradient and eval. With `none`, a Qwen3 config (no
+`rope_adjustments`) uses plain RoPE up to `block_size` (40,960), but above it
+interpolates all positions by `width / block_size`, which differs between
+phases and degrades the model. The drivers therefore refuse a prompt +
+`--max-new-tokens` above `block_size` with `none`. Use Qwen's static YaRN
+instead: `--rope-yarn-variant static --rope-factor 2
+--rope-original-max-seq-len 32768` up to ~64k, `--rope-factor 4` up to
+~128k. Dynamic YaRN is not offered, since its factor depends on the width.
+
 ## 4. Multi-GPU (data parallel)
 
 `--distributed` runs one GRPO run over N GPUs of one machine: rank r of N
@@ -596,7 +609,8 @@ tokenizer the prompts are shorter:
 | 128k | 106,241 | 107,871 | 108,972 |
 
 Qwen3-1.7B's configured context is 40,960 tokens, so 64k and 128k inputs go
-beyond it (as in the HELMET nq 64k runs).
+beyond it (as in the HELMET nq 64k runs). These runs need static YaRN (see
+"RoPE beyond block_size" in section 3).
 
 ### Rewards
 

@@ -48,6 +48,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from grpo_helmet import decode_row, targets_of  # noqa: E402
 
 from keys_values.finetune.args import KVCacheArgs, SDPAArgs
+from keys_values.finetune.longcontext_full import get_mha_and_cache_kwargs
 from keys_values.finetune.utils import load_checkpoint
 from keys_values.rl.runtime import SingleDevice
 from keys_values.config import Config
@@ -62,9 +63,11 @@ from keys_values.kvcache.factory import (
 from keys_values.model import GPT
 from keys_values.rl.grpo.loop import create_rollout_inference
 from keys_values.rl.grpo.rollout import generate_completions
-from keys_values.rl.grpo.rope import (
-    rl_mha_and_cache_kwargs,
-    rl_position_encoding,
+from keys_values.pos_encoding import position_encoding_factory
+from keys_values.rl.grpo.attention import (
+    add_rope_arguments,
+    check_rl_rope,
+    rope_args_from_cli,
 )
 
 
@@ -140,7 +143,9 @@ def main() -> None:
         "(FlexAttention with kv_lens on CUDA). One inference object per "
         "checkpoint and eval cache.",
     )
+    add_rope_arguments(p)
     args = p.parse_args()
+    rope = rope_args_from_cli(args)
 
     dtype = torch.float32 if args.device == "cpu" else torch.bfloat16
     fabric = SingleDevice.create(args.device)
@@ -192,9 +197,13 @@ def main() -> None:
         f"prompt tokens max={max_len}"
     )
 
+    check_rl_rope(config, rope, max_len + args.max_new_tokens)
     check_valid_checkpoint_dir(checkpoint_dir)
     with fabric.init_module(empty_init=True):
-        gpt_model = GPT(config, pos_encoding=rl_position_encoding(config))
+        gpt_model = GPT(
+            config,
+            pos_encoding=position_encoding_factory(config, **rope.kwargs_for_factory()),
+        )
     load_checkpoint(gpt_model, checkpoint_dir / LIT_MODEL_FNAME)
     gpt_model.to(fabric.device)
     base_sd = {k: v.detach().cpu().clone() for k, v in gpt_model.state_dict().items()}
@@ -223,12 +232,9 @@ def main() -> None:
             # FlexAttention otherwise; the fast single-token graph runs FlexAttention
             # with these kv_lens. Also updates `ckw`: the caches build
             # their own MHA.
-            # Standard RoPE at every width (rl_position_encoding, #204): the
-            # caches share the model's encoding object.
-            mha_kwargs = rl_mha_and_cache_kwargs(
+            get_mha_and_cache_kwargs(
                 attention_forward_temp_size_gb=None,
                 config=config,
-                pos_encoding=gpt_model.mha.pos_encoding,
                 kv_cache=KVCacheArgs(
                     name=cache_name,
                     cache_length=cl,
@@ -240,8 +246,11 @@ def main() -> None:
                     flex_extend_kv=False,
                     flashinfer_attention=not args.disable_flashinfer,
                 ),
+                rope=rope,
                 devices=1,
             )
+            # The caches share the model's encoding object
+            ckw["pos_encoding"] = gpt_model.mha.pos_encoding
             gpt_model.assign_kv_caches(
                 KVCacheFactory.create(
                     gpt_model=gpt_model,

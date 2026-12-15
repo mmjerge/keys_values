@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """
-SDPA arguments of the GRPO gradient cells.
+SDPA arguments of the GRPO gradient cells, and RoPE arguments of the RL
+drivers (:func:`add_rope_arguments`, :func:`check_rl_rope`).
 
 The RL drivers configure attention with the library's
 :func:`keys_values.finetune.longcontext_full.get_mha_and_cache_kwargs`, so
@@ -33,10 +34,13 @@ gives them their own arguments (``kv_lens=None``), which
 :func:`gradient_mha` applies to a shallow copy of ``kv_cache.mha``.
 """
 
+import argparse
 from typing import Any, Dict
 
 import torch
 
+from keys_values.config import Config
+from keys_values.finetune.args import RoPEArgs
 from keys_values.attention.base import (
     SDPA_IMPL_EAGER_BLOCKS,
     SDPA_IMPL_FLEXATTENTION,
@@ -117,3 +121,50 @@ def gradient_sdpa_mode_name(
     mha = gradient_mha(kv_cache.mha, train_cache_kwargs.get("flexatt_args"))
     mode = select_sdpa_mode(mha, mha._get_sliding_window_size(kv_cache.block_idx))
     return SDPA_MODE_NAMES.get(mode, str(mode))
+
+
+def add_rope_arguments(parser: argparse.ArgumentParser) -> None:
+    """Adds the ``--rope-*`` flags read by :func:`rope_args_from_cli`."""
+    parser.add_argument(
+        "--rope-yarn-variant",
+        choices=["none", "static"],
+        default="none",
+        help="RoPEArgs.yarn_variant. 'dynamic' is not supported: its factor "
+        "depends on the width, which differs between rollout, gradient and eval.",
+    )
+    parser.add_argument("--rope-factor", type=float, default=None)
+    parser.add_argument("--rope-original-max-seq-len", type=int, default=None)
+
+
+def rope_args_from_cli(args: argparse.Namespace) -> RoPEArgs:
+    return RoPEArgs(
+        yarn_variant=args.rope_yarn_variant,
+        factor=args.rope_factor,
+        original_max_seq_len=args.rope_original_max_seq_len,
+    )
+
+
+def check_rl_rope(config: Config, rope: RoPEArgs, max_width: int) -> None:
+    """
+    Raises if the position encoding would depend on the width (set by
+    ``set_max_seq_length``) for widths up to ``max_width``: rollout, gradient
+    and eval run at different widths. This is the case for dynamic YaRN, and
+    for ``"none"`` without ``rope_adjustments`` above ``config.block_size``
+    (linear interpolation of all positions by ``width / block_size``).
+    """
+    if rope.yarn_variant == "dynamic":
+        raise ValueError("rope.yarn_variant 'dynamic' is not supported for RL")
+    if (
+        max_width > config.block_size
+        and rope.yarn_variant == "none"
+        and config.rope_adjustments is None
+        and rope.factor is None
+        and rope.original_max_seq_len is None
+    ):
+        raise ValueError(
+            f"Maximum width {max_width} > block_size {config.block_size}, where "
+            "RoPE without rope_adjustments interpolates all positions. Pass "
+            "--rope-yarn-variant static --rope-factor 2 "
+            "--rope-original-max-seq-len 32768 (Qwen3 up to ~64k; factor 4 "
+            "for ~128k)."
+        )

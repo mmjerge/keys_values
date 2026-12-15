@@ -49,6 +49,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from grpo_helmet import evaluate, targets_of  # noqa: E402
 
 from keys_values.finetune.args import KVCacheArgs, SDPAArgs
+from keys_values.finetune.longcontext_full import get_mha_and_cache_kwargs
 from keys_values.finetune.utils import load_checkpoint
 from keys_values.rl.runtime import SingleDevice
 from keys_values.config import Config
@@ -58,9 +59,13 @@ from keys_values.head_model import CrossEntropyOnLogits
 from keys_values.kvcache.factory import KVCacheFactory
 from keys_values.kvcache.gradient.main import LongContextGradientModel
 from keys_values.model import GPT
-from keys_values.rl.grpo.attention import gradient_train_cache_kwargs
+from keys_values.rl.grpo.attention import (
+    add_rope_arguments,
+    check_rl_rope,
+    gradient_train_cache_kwargs,
+    rope_args_from_cli,
+)
 from keys_values.rl.grpo.loop import create_rollout_inference
-from keys_values.rl.grpo.rope import rl_mha_and_cache_kwargs
 from keys_values.utils import VerbosityLevels
 
 
@@ -97,7 +102,9 @@ def main() -> None:
         "the 2x FlexAttention baseline on CUDA.",
     )
     p.add_argument("--access-token", default=None)
+    add_rope_arguments(p)
     args = p.parse_args()
+    rope = rope_args_from_cli(args)
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -141,6 +148,7 @@ def main() -> None:
     lens = [int(s.size(0)) for s in full_seqs]
     max_len = max(lens)
     cache_length = args.cache_length or (max_len + 8)
+    check_rl_rope(config, rope, max_len + args.max_new_tokens)
     print(
         f"HELMET {args.dataset_key}/{args.max_length}: {len(train_records)} train, "
         f"{len(eval_records)} eval; seq tokens avg={sum(lens)//len(lens)} max={max_len}; "
@@ -160,9 +168,7 @@ def main() -> None:
     # FlexAttention otherwise; the fast single-token graph runs FlexAttention
     # with these kv_lens. Also updates `cache_kwargs`: the caches build
     # their own MHA.
-    # Standard RoPE at every width (rl_position_encoding, #204), one
-    # encoding object for the model and the caches.
-    mha_kwargs = rl_mha_and_cache_kwargs(
+    mha_kwargs = get_mha_and_cache_kwargs(
         attention_forward_temp_size_gb=None,
         config=config,
         kv_cache=KVCacheArgs(
@@ -176,6 +182,7 @@ def main() -> None:
             flex_extend_kv=False,
             flashinfer_attention=not args.disable_flashinfer,
         ),
+        rope=rope,
         devices=1,
     )
     # Gradient cells: FlexAttention on CUDA with their own kv_lens=None args
